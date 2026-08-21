@@ -1,0 +1,485 @@
+name: main
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+jobs:
+  testing:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_MSRV, RUST_NIGHTLY
+          cargo-tools: CARGO_NEXTEST_VERSION
+
+      # execute
+      - name: Build
+        run: cargo build --workspace --all-targets --verbose --locked --color always
+      - name: Tests
+        if: success() || failure()
+        run: cargo nextest run --verbose --workspace --profile ci
+      - name: Test duration budget
+        if: success() || failure()
+        run: ./.github/scripts/test-duration.py target/nextest/ci/junit.xml 900 30
+      - name: Publish test duration evidence
+        if: success() || failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-durations-${{ runner.os }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: error
+      - name: Flake Check
+        if: success() || failure()
+        shell: bash
+        run: ./.github/scripts/flake-report.sh
+      - name: Docs
+        if: success() || failure()
+        env:
+          RUSTDOCFLAGS: "--cfg docsrs -D warnings"
+        run: cargo +${{ env.RUST_NIGHTLY }} doc --no-deps --verbose --workspace --all-features --locked
+      - name: Doc Tests
+        if: success() || failure()
+        run: cargo test --doc --verbose --workspace --all-features
+
+  release:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_MSRV
+
+      # execute
+      - name: Release Build
+        run: cargo build --workspace --verbose --locked --color always --release
+
+  static-analysis:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_LATEST
+          rust-components: clippy, rustfmt
+          cargo-tools: CARGO_WORKSPACES_VERSION, CARGO_ENSURE_NO_CYCLIC_DEPS_VERSION, CARGO_ENSURE_NO_DEFAULT_FEATURES_VERSION, CARGO_DENY_VERSION, CARGO_SORT_VERSION
+
+      # execute
+      - name: CI script tests
+        shell: bash
+        run: |
+          ./.github/scripts/flake-report.test.sh
+          ./.github/scripts/test-duration.test.sh
+          ./.github/scripts/network-curl.test.sh
+          ./.github/scripts/validate-archive.test.sh
+          ./.github/scripts/release-security.test.sh
+          ./.github/scripts/package-pypi.test.sh
+          ./.github/scripts/locked-publishers.test.sh
+          ./.github/scripts/advisory-graphs.test.sh
+          python3 ./.github/scripts/action-pins.test.py
+          python3 ./.github/scripts/cargo-package-selectors.test.py
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Source Format
+        if: success() || failure()
+        run: cargo fmt --all -- --check
+      - name: Cargo.toml Format
+        if: success() || failure()
+        run: cargo sort --check --grouped --workspace
+      - name: Package publishable crates
+        if: success() || failure()
+        run: python3 .github/scripts/package-crates.py
+      - name: Cyclic Dependencies
+        if: success() || failure()
+        run: cargo ensure-no-cyclic-deps
+      - name: Default Features
+        if: success() || failure()
+        run: cargo ensure-no-default-features
+      - name: Dependency Validation
+        if: success() || failure()
+        run: cargo deny --all-features --workspace --color always check all
+      - name: Zed Dependency Validation
+        if: success() || failure()
+        run: cargo deny --all-features --color always --manifest-path spellotron/editors/zed/Cargo.toml check all
+      - name: Zed Clippy
+        if: success() || failure()
+        run: cargo clippy --manifest-path spellotron/editors/zed/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Zed Source Format
+        if: success() || failure()
+        run: cargo fmt --manifest-path spellotron/editors/zed/Cargo.toml -- --check
+      - name: Zed Cargo.toml Format
+        if: success() || failure()
+        run: cargo sort --check --grouped --manifest-path spellotron/editors/zed/Cargo.toml
+
+  editor-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SPELLOTRON_BIN: ${{ github.workspace }}/target/release/spellotron
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup Rust
+        uses: ./.github/actions/setup
+        with:
+          rust-toolchain: RUST_LATEST
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 20
+      # The Electron that @vscode/test-electron downloads needs these shared libraries, and a
+      # display; xvfb provides the latter to the real editor without a screen.
+      - name: Install desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libnss3 libnspr4 libgbm1 libasound2t64 \
+            libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libgtk-3-0t64 \
+            libxkbcommon0 libxdamage1 libxcomposite1 libxrandr2 libxfixes3 \
+            libpango-1.0-0 libcairo2 libatspi2.0-0t64
+      - name: Build the spellotron binary
+        run: cargo build --release --bin spellotron --locked
+      # Real Neovim and Helix builds, pinned, so the client tests run against actual editors.
+      - name: Install Neovim and Helix
+        run: bash .github/scripts/install-editor-tools.sh "$GITHUB_WORKSPACE/.editor-tools"
+      - name: Editor guide stays in sync with the tested fixtures
+        run: python3 spellotron/editors/tests/check_docs_sync.py
+      - name: Neovim client test
+        run: bash spellotron/editors/tests/neovim/run.sh
+      - name: Helix client test
+        run: bash spellotron/editors/tests/helix/run.sh
+      - name: Install VS Code extension dependencies
+        working-directory: spellotron/editors/vscode
+        run: npm ci
+      - name: VS Code unit tests
+        working-directory: spellotron/editors/vscode
+        run: npm test
+      - name: VS Code extension integration test (real Extension Host)
+        working-directory: spellotron/editors/vscode
+        run: xvfb-run -a npm run test:integration
+      - name: VS Code extension installed from a .vsix into a clean profile
+        working-directory: spellotron/editors/vscode
+        run: xvfb-run -a npm run test:vsix
+      - name: Generic LSP Client running spellotron
+        working-directory: spellotron/editors/vscode
+        run: xvfb-run -a npm run test:glspc
+      - name: Zed tests
+        run: cargo test --manifest-path spellotron/editors/zed/Cargo.toml --locked
+
+  # The wrappers that reach npm, PyPI, VS Code, and Zed have their own release
+  # infrastructure, exercised here so a change that breaks packaging fails in a
+  # pull request rather than at a tag. Nothing here contacts a package registry
+  # or a marketplace: it builds and validates the publishable artifacts and stops
+  # short of publishing them.
+  packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup Rust
+        uses: ./.github/actions/setup
+        with:
+          rust-toolchain: RUST_LATEST
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 20
+      - name: Build and validate the PyPI package
+        run: python3 .github/scripts/package-pypi.py --outdir dist/pypi
+      - name: Test and validate the npm package
+        working-directory: spellotron/packaging/npm
+        run: npm test
+      - name: Validate the publishable npm artifact
+        run: python3 .github/scripts/package-npm.py
+      - name: Build and validate the VS Code extension
+        working-directory: spellotron/editors/vscode
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run compile
+          ./node_modules/.bin/vsce package --out spellotron.vsix
+      - name: Validate the .vsix
+        run: python3 .github/scripts/package-vscode.py --vsix spellotron/editors/vscode/spellotron.vsix
+      - name: Build and validate the Zed extension
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-wasip2
+          cargo build --manifest-path spellotron/editors/zed/Cargo.toml --release --target wasm32-wasip2 --locked
+          python3 .github/scripts/package-zed.py
+
+  # The GHCR image is built and pushed only from a tag. This job is the ordinary
+  # CI counterpart: it statically validates the Dockerfile and the release job,
+  # and lints the Dockerfile with buildx, without ever pushing or needing a
+  # published release to exist.
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install a YAML parser
+        run: pip install pyyaml
+      - name: Validate the container publishing infrastructure
+        run: python3 .github/scripts/validate-container.py
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Lint the Dockerfile without building or pushing
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          call: check
+
+  # The reason this project exists is that its predecessor needed a C toolchain and a system
+  # library to build. That promise is only worth what it can be checked by, so these are targets
+  # where a native dependency would have nowhere to come from: `cargo check` needs no linker, so a
+  # failure here means a C dependency entered the graph rather than that a runner lacks a
+  # cross-linker.
+  portability:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm32-unknown-unknown, x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_MSRV
+
+      # execute
+      - name: Add target
+        run: rustup target add ${{ matrix.target }}
+      - name: Check the libraries on a target with no C toolchain
+        run: cargo check -p cargo-spellotron-text -p cargo-spellotron-extract -p cargo-spellotron-engine --target ${{ matrix.target }} --verbose --locked --color always
+
+  # The released binary is what most people run, and it is built for eight targets at tag time by a
+  # workflow that until then has never been exercised. Cross-compiling it here, on the two targets
+  # most likely to break, means a release fails in a pull request rather than in front of users.
+  #
+  # These targets exercise release-only cross compilation before a tag depends on it.
+  release-dry-run:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_LATEST
+      - name: Set up the cross toolchain
+        uses: taiki-e/setup-cross-toolchain-action@12b7ad4acfa95a1476779d6c06699b96ec1691f8 # v1
+        with:
+          target: ${{ matrix.target }}
+
+      # execute
+      - name: Build the binary
+        run: cargo build --locked --release -p cargo-spellotron --bin spellotron --target ${{ matrix.target }} --color always
+      - name: Check that it runs
+        run: cargo run --locked --release -p cargo-spellotron --bin spellotron --target ${{ matrix.target }} -- --version
+
+  spell-check:
+    runs-on: ubuntu-latest
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_LATEST
+
+      # The dictionary is data — a `.aff` and a `.dic` are text files — so installing it brings in
+      # no native library and no build tooling. This is the whole point of the project: the
+      # dictionary is the only thing that comes from the system, and it is not code.
+      - name: Install Dictionary
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y hunspell-en-us
+
+      # execute
+      #
+      # Dogfooding: the tool checks its own spelling. A change that breaks checking therefore
+      # cannot land quietly, and the maintainers feel every usability decision before users do.
+      - name: Check Spelling
+        run: cargo run --locked -p cargo-spellotron --bin spellotron -- check
+
+  extended-analysis:
+    name: extended-analysis (${{ matrix.os }})
+    if: github.event_name == 'pull_request'
+    needs: [testing, static-analysis]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_NIGHTLY
+          cargo-tools: CARGO_UDEPS_VERSION, CARGO_CAREFUL_VERSION, CARGO_NEXTEST_VERSION
+
+      # execute
+      - name: Udeps
+        run: cargo +${{ env.RUST_NIGHTLY }} udeps --all-features --workspace --color always
+      - name: Careful
+        if: success() || failure()
+        run: cargo +${{ env.RUST_NIGHTLY }} careful nextest run --all-features --workspace --color always --target ${{ matrix.target }}
+
+  mutation-testing:
+    if: github.event_name == 'pull_request'
+    needs: [testing]
+    runs-on: ubuntu-latest
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          enable-wild-linker: true
+          rust-toolchain: RUST_NIGHTLY
+          cargo-tools: CARGO_MUTANTS_VERSION, CARGO_NEXTEST_VERSION
+
+      # execute
+      - name: Generate PR Diff
+        run: git diff origin/main...HEAD >diff.txt
+      - name: Mutate Diff
+        timeout-minutes: 45
+        run: cargo mutants --test-workspace=true --colors=never --jobs=2 --build-timeout=120 --cap-lints=true --in-diff diff.txt
+
+  # The scanners and dependency readers consume adversarial repository text. A loop, panic, or
+  # invalid span in any of them takes the whole run down, and those properties are impossible to
+  # cover exhaustively with examples.
+  #
+  # This is a smoke run, not a campaign: each target gets two minutes over a corpus seeded with the
+  # unterminated constructs that example tests keep finding bugs in. It is meant to catch a
+  # regression introduced in the pull request, and to keep the targets compiling — a fuzz target
+  # that stopped building a year ago is the usual way fuzzing quietly stops happening.
+  fuzzing:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [extract, tokenize]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_NIGHTLY
+          cargo-tools: CARGO_BOLERO_VERSION
+
+      # execute
+      - name: Fuzz ${{ matrix.target }}
+        timeout-minutes: 10
+        run: >-
+          cargo bolero test
+          --package cargo-spellotron-fuzz
+          --engine libfuzzer
+          --toolchain ${{ env.RUST_NIGHTLY }}
+          --sanitizer address
+          -T 120s
+          --max-input-length 8192
+          --timeout 10s
+          ${{ matrix.target }}
+      - name: Save any crash that was found
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: crates/cargo-spellotron-fuzz/tests/${{ matrix.target }}/crashes
+          if-no-files-found: ignore
+
+  coverage:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_NIGHTLY
+          rust-components: llvm-tools-preview
+          cargo-tools: CARGO_LLVM_COV_VERSION
+
+      # execute
+      - name: Generate Coverage
+        run: cargo +${{ env.RUST_NIGHTLY }} llvm-cov --all-features --workspace --lcov --output-path lcov-all.info
+      - name: Upload Coverage to Codecov
+        uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # v6.0.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov-all.info
+          fail_ci_if_error: true

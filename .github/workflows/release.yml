@@ -1,0 +1,361 @@
+name: Release
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - v[0-9]+.*
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: taiki-e/create-gh-release-action@eba8ea96c86cca8a37f1b56e94b4d13301fba651 # v1.11.0
+        with:
+          changelog: CHANGELOG.md
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  upload-assets:
+    needs: [create-release]
+    environment: release
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # The archive is what someone with no Rust toolchain downloads, so it carries the project and
+      # bundled-dictionary licenses, the README, and a checksum for the unfamiliar binary.
+      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+        id: upload
+        with:
+          bin: spellotron,cargo-spellotron
+          token: ${{ secrets.GITHUB_TOKEN }}
+          target: ${{ matrix.target }}
+          include: LICENSE,README.md,crates/cargo-spellotron-lib/dictionaries/en_US/LICENSE.txt
+          checksum: sha256
+          # Archive names are part of the published interface: `cargo binstall` derives the URL it
+          # fetches from them, through the metadata in `crates/cargo-spellotron/Cargo.toml`.
+          archive: spellotron-$target
+      - name: Attest the release archive
+        id: attest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ runner.os == 'Windows' && steps.upload.outputs.zip || steps.upload.outputs.tar }}
+      - name: Publish the offline attestation bundle
+        shell: bash
+        env:
+          ARCHIVE: ${{ runner.os == 'Windows' && steps.upload.outputs.zip || steps.upload.outputs.tar }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp "$BUNDLE" "${ARCHIVE}.sigstore.json"
+          gh release upload "$GITHUB_REF_NAME" "${ARCHIVE}.sigstore.json" --clobber
+
+  verify-action:
+    needs: [upload-assets]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Write fixtures
+        shell: bash
+        run: |
+          mkdir -p action-release-test
+          printf '%s\n' '// Nothing is misspelled here.' >action-release-test/clean.rs
+          printf '%s\n' '// A paramter is misspelled here.' >action-release-test/dirty.rs
+      - name: Download and run the published release
+        uses: ./
+        with:
+          version: ${{ github.ref_name }}
+          files: action-release-test/clean.rs
+          isolated: true
+      - name: The published release reports findings
+        id: dirty
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ github.ref_name }}
+          files: action-release-test/dirty.rs
+          isolated: true
+      - name: Verify the expected failure
+        if: steps.dirty.outcome != 'failure'
+        shell: bash
+        run: |
+          echo "the published release accepted a known misspelling" >&2
+          exit 1
+
+  publish-crates:
+    runs-on: ubuntu-latest
+    needs: [upload-assets]
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: rust-lang/crates-io-auth-action@bbd81622f20ce9e2dd9622e3218b975523e45bbe # v1.0.4
+        id: auth
+      # Publication order follows the dependency graph: a crate cannot be published before
+      # everything it depends on is already on the registry.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          publish() {
+            local crate=$1
+
+            for attempt in {1..12}; do
+              if cargo publish --locked -p "$crate"; then
+                return
+              fi
+
+              if [[ "$attempt" == 12 ]]; then
+                echo "publishing $crate still failed after the registry propagation window" >&2
+                return 1
+              fi
+
+              echo "waiting for the dependencies of $crate to appear in the registry"
+              sleep 10
+            done
+          }
+
+          for crate in cargo-spellotron-text cargo-spellotron-extract cargo-spellotron-engine cargo-spellotron-lsp cargo-spellotron-lib cargo-spellotron; do
+            publish "$crate"
+          done
+
+  # ---------------------------------------------------------------------------
+  # Registry channels. Each of these is gated on the `release` environment and,
+  # like `publish-crates`, only ever runs from a `v*` tag. They turn the release
+  # archives the matrix above uploaded into packages a foreign package manager
+  # understands. None of them builds a binary: the wrappers download the release
+  # archive at run time, so what is published here is only the thin wrapper.
+  # ---------------------------------------------------------------------------
+
+  publish-pypi:
+    needs: [upload-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # Trusted publishing to PyPI mints a short-lived token from this identity,
+      # so no long-lived PyPI secret is stored.
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: The packaged version matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          pkg=$(python3 -c "import tomllib; print(tomllib.load(open('spellotron/packaging/pypi/pyproject.toml','rb'))['project']['version'])")
+          if [[ "$tag" != "$pkg" ]]; then
+            echo "pyproject version $pkg does not match tag $tag; bump the PyPI package" >&2
+            exit 1
+          fi
+      - name: Build and validate the artifacts
+        run: python3 .github/scripts/package-pypi.py --outdir dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: dist
+
+  publish-npm:
+    needs: [upload-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # npm provenance is attested from this identity on publish.
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+      - name: The packaged version matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          pkg=$(node -p "require('./spellotron/packaging/npm/package.json').version")
+          if [[ "$tag" != "$pkg" ]]; then
+            echo "npm package version $pkg does not match tag $tag; bump the npm package" >&2
+            exit 1
+          fi
+      - name: Validate the package
+        run: python3 .github/scripts/package-npm.py
+      - name: Publish to npm
+        working-directory: spellotron/packaging/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+  publish-vscode:
+    needs: [upload-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 20
+      - name: Install and build the extension
+        working-directory: spellotron/editors/vscode
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run compile
+      - name: Verify locked publisher CLIs
+        working-directory: spellotron/editors/vscode
+        run: |
+          set -euo pipefail
+          # Credential-bearing steps must never dynamically resolve packages. The
+          # publisher CLIs are locked in package-lock.json and installed by `npm ci`
+          # above; verify their local binaries exist before any credential is used.
+          test -x node_modules/.bin/vsce  || { echo "vsce not installed from lockfile" >&2; exit 1; }
+          test -x node_modules/.bin/ovsx  || { echo "ovsx not installed from lockfile" >&2; exit 1; }
+      - name: Package the .vsix
+        working-directory: spellotron/editors/vscode
+        run: ./node_modules/.bin/vsce package --out spellotron-${GITHUB_REF_NAME#v}.vsix
+      - name: Validate the .vsix
+        run: python3 .github/scripts/package-vscode.py --vsix "spellotron/editors/vscode/spellotron-${GITHUB_REF_NAME#v}.vsix"
+      - name: Publish to the Visual Studio Marketplace
+        working-directory: spellotron/editors/vscode
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: ./node_modules/.bin/vsce publish --packagePath "spellotron-${GITHUB_REF_NAME#v}.vsix"
+      - name: Publish to Open VSX
+        working-directory: spellotron/editors/vscode
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: ./node_modules/.bin/ovsx publish "spellotron-${GITHUB_REF_NAME#v}.vsix" --pat "$OVSX_PAT"
+
+  prepare-zed:
+    needs: [upload-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: ./.github/actions/setup
+        with:
+          rust-toolchain: RUST_LATEST
+      # Zed loads the extension as WebAssembly; building it here is what proves
+      # the artifact this release would submit actually compiles.
+      - name: Build the WebAssembly extension
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-wasip2
+          cargo build --manifest-path spellotron/editors/zed/Cargo.toml --release --target wasm32-wasip2 --locked
+      - name: Validate and prepare the submission
+        run: python3 .github/scripts/package-zed.py --emit-submission zed-extensions-entry.toml
+      # Zed has no direct publish API: the submission is a pull request against
+      # zed-industries/extensions. The prepared entry is published as a build
+      # artifact for a maintainer to open that pull request with.
+      - name: Publish the submission metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zed-extension-submission
+          path: |
+            zed-extensions-entry.toml
+            spellotron/editors/zed/target/wasm32-wasip2/release/*.wasm
+          if-no-files-found: error
+
+  publish-container:
+    needs: [upload-assets]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: The version to fetch, without the leading v
+        id: version
+        shell: bash
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/geeknoid/spellotron
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/geeknoid/spellotron
+      - name: Build and push the multi-architecture image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+      - name: Attest the published image digest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-name: ghcr.io/geeknoid/spellotron
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

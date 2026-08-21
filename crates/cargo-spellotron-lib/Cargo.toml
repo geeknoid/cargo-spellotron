@@ -1,0 +1,55 @@
+[package]
+name = "cargo-spellotron-lib"
+description = "Implementation detail of the spellotron binary; do not depend on this directly"
+keywords = ["spelling", "spellcheck", "internal"]
+categories = ["development-tools"]
+readme = "README.md"
+publish = true
+
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[target.'cfg(any(unix, windows))'.dependencies]
+atomicwrites.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+# HARD CONSTRAINT: no C and no `build.rs` anywhere in this graph. That constraint is the reason
+# this project exists, and the `portability` CI job exists to notice if it is ever broken.
+# The application binary (cargo-spellotron crate) is the single documented exception: it installs
+# mimalloc, which compiles C. That dependency is confined to the binary and excluded from this
+# library graph.
+
+[dependencies]
+camino.workspace = true
+cargo-spellotron-engine = { workspace = true, features = ["serde"] }
+cargo-spellotron-extract.workspace = true
+cargo-spellotron-lsp.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+compact_str.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+globset.workspace = true
+ignore.workspace = true
+lsp-server.workspace = true
+owo-colors.workspace = true
+regex.workspace = true
+rustc-hash.workspace = true
+saphyr-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+unicode-width.workspace = true
+xmlparser.workspace = true
+
+[lints]
+workspace = true

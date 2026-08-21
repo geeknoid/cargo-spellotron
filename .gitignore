@@ -1,0 +1,11 @@
+/target
+/.idea
+/.claude
+/spellotron-report.json
+/mutants.out
+/mutants.out.old
+/junit.xml
+/crates/cargo-spellotron-fuzz/tests/*/crashes
+/dist
+/zed-extensions-entry.toml
+/.editor-tools

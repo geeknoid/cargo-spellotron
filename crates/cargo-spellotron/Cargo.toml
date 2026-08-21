@@ -1,0 +1,64 @@
+[package]
+name = "cargo-spellotron"
+description = "A fast, pure-Rust spell checker for source code, with a CLI and a language server"
+keywords = ["spelling", "spellcheck", "lint", "cli", "language-server"]
+categories = ["command-line-utilities", "development-tools", "text-processing"]
+readme = "../../README.md"
+
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+# mimalloc is gated to non-WASM targets: the library crates may be compiled to wasm32 (e.g. the
+# Zed extension), and mimalloc's C code cannot target WebAssembly. The binary is never built for
+# WASM, but the gate makes the boundary explicit.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc.workspace = true
+
+# Lets `cargo binstall cargo-spellotron` fetch a released archive instead of compiling one, which is
+# the difference between a five-second install and a five-minute one. The URL and layout have to
+# match what the release workflow uploads, so the two are changed together or not at all.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/spellotron-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+# The reusable library crates in this workspace forbid C code and `build.rs`: that constraint is
+# why this project exists, and the `portability` CI job enforces it by checking those crates on
+# wasm32 and musl where a C toolchain is absent.
+#
+# This *application* crate is the single, documented exception. It installs mimalloc as the global
+# allocator; mimalloc compiles C via `libmimalloc-sys` and a `build.rs`. That dependency lives
+# only in this binary's graph, never in the reusable libraries, and the portability job does not
+# check this crate.
+
+[[bin]]
+name = "cargo-spellotron"
+path = "src/cargo-spellotron.rs"
+
+[[bin]]
+name = "spellotron"
+path = "src/main.rs"
+
+[dependencies]
+cargo-spellotron-lib.workspace = true
+crossterm.workspace = true
+terminal_size.workspace = true
+
+# Only the end-to-end editor test needs these: it speaks the protocol to the built binary by hand,
+# so it frames its own messages rather than depending on the server's own client types.
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

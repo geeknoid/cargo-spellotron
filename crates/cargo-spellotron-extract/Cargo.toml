@@ -1,0 +1,27 @@
+[package]
+name = "cargo-spellotron-extract"
+description = "Finds the comments, documentation, and literals in source files, in pure Rust"
+keywords = ["spelling", "comments", "parsing", "source", "text"]
+categories = ["text-processing", "parser-implementations"]
+readme = "README.md"
+
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+# HARD CONSTRAINT: no C, no `build.rs`, no generated grammars.
+# This is the crate where a tree-sitter dependency would be most tempting and most expensive: its
+# grammars are generated C. See the crate docs for the trade that was made instead.
+# The application binary is the single documented exception (it installs mimalloc); this library
+# graph remains pure Rust.
+
+[dependencies]
+cargo-spellotron-text.workspace = true
+caseless.workspace = true
+memchr.workspace = true
+
+[lints]
+workspace = true

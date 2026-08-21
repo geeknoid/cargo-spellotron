@@ -1,0 +1,102 @@
+name: SARIF integration
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  code-scanning:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_MSRV
+      - name: Build
+        run: cargo build --locked --release -p cargo-spellotron --bin spellotron
+      - name: Write fixture
+        run: |
+          mkdir -p sarif-test
+          printf '%s\n' '// A paramter survives a reindent.' >sarif-test/sample.rs
+      - name: Produce first log
+        id: first-check
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: target/release/spellotron
+          files: sarif-test/sample.rs
+          isolated: true
+          annotate: false
+          sarif: sarif-test/first.sarif
+      - name: Upload first log
+        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4
+        with:
+          sarif_file: sarif-test/first.sarif
+          category: spellotron-fingerprint-integration
+          wait-for-processing: true
+      - name: Find first alert
+        id: first-alert
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const alerts = await github.paginate(github.rest.codeScanning.listAlertsForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.ref,
+              state: 'open',
+              per_page: 100,
+            });
+            const matching = alerts.filter(
+              alert => alert.most_recent_instance?.category === 'spellotron-fingerprint-integration'
+            );
+            if (matching.length !== 1) {
+              core.setFailed(`expected one Spellotron alert, found ${matching.length}`);
+              return;
+            }
+            core.setOutput('number', matching[0].number);
+      - name: Reindent fixture
+        run: printf '%s\n' '    // A paramter survives a reindent.' >sarif-test/sample.rs
+      - name: Produce reindented log
+        id: second-check
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: target/release/spellotron
+          files: sarif-test/sample.rs
+          isolated: true
+          annotate: false
+          sarif: sarif-test/second.sarif
+      - name: Upload reindented log
+        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4
+        with:
+          sarif_file: sarif-test/second.sarif
+          category: spellotron-fingerprint-integration
+          wait-for-processing: true
+      - name: Verify alert identity
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          FIRST_ALERT: ${{ steps.first-alert.outputs.number }}
+        with:
+          script: |
+            const alerts = await github.paginate(github.rest.codeScanning.listAlertsForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.ref,
+              state: 'open',
+              per_page: 100,
+            });
+            const matching = alerts.filter(
+              alert => alert.most_recent_instance?.category === 'spellotron-fingerprint-integration'
+            );
+            if (matching.length !== 1 || String(matching[0].number) !== process.env.FIRST_ALERT) {
+              core.setFailed('the reindented finding did not retain its code-scanning alert identity');
+            }

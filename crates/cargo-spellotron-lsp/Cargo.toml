@@ -1,0 +1,30 @@
+[package]
+name = "cargo-spellotron-lsp"
+description = "A Language Server Protocol server for spell checking source code, in pure Rust"
+keywords = ["spelling", "spellcheck", "lsp", "language-server", "editor"]
+categories = ["development-tools", "text-processing"]
+readme = "README.md"
+
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+# HARD CONSTRAINT: no C, no `build.rs`. An editor plugin that cannot be installed because a native
+# toolchain is missing is the problem this project exists to remove.
+# The application binary is the single documented exception (it installs mimalloc); this library
+# graph remains pure Rust.
+
+[dependencies]
+camino.workspace = true
+cargo-spellotron-text = { workspace = true, features = ["serde"] }
+crossbeam-channel.workspace = true
+lsp-server.workspace = true
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

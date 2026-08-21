@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# The fuzzing corpus is a set of byte sequences, not text. Rewriting a line ending in one changes
+# the input the seed exists to represent, and a seed made of nothing but newlines would stop being
+# that seed on a Windows checkout.
+crates/cargo-spellotron-fuzz/tests/*/corpus/** -text

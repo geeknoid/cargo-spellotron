@@ -1,0 +1,188 @@
+name: action
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+# The composite action at the repository root is the thing most people will run, and nothing else in
+# CI touches it. Exercising it here against a binary built from the commit under review means a
+# change that breaks it fails in a pull request rather than in someone else's workflow, and it means
+# the action is tested before the release it would otherwise have to download exists.
+jobs:
+  action:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          enable-sccache: true
+          rust-toolchain: RUST_MSRV
+
+      - name: Build the binary the action will run
+        run: cargo build --locked --release -p cargo-spellotron --bin spellotron --color always
+      - name: Locate it
+        id: binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            echo "path=target/release/spellotron.exe" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=target/release/spellotron" >> "$GITHUB_OUTPUT"
+          fi
+
+      # execute
+      #
+      # The fixtures are written here rather than taken from the repository so that the test does
+      # not depend on which word list the runner's dictionary was built from. Every en_US Hunspell
+      # dictionary knows the words in the clean fixture, and offers exactly one correction for each
+      # of the two in the dirty one.
+      - name: Write the fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p action-test/clean action-test/dirty action-test/diff
+          echo '// A comment with nothing wrong in it.' > action-test/clean/sample.rs
+          echo '// Another clean comment.' > ./--spellotron-option.rs
+          echo '// A paramter in an enviroment.' > action-test/dirty/sample.rs
+          printf '%s\n' '// A paramter in a comment.' '// An enviroment in a comment.' \
+            > action-test/diff/sample.rs
+          cat > action-test/change.patch <<'PATCH'
+          diff --git a/action-test/diff/sample.rs b/action-test/diff/sample.rs
+          --- a/action-test/diff/sample.rs
+          +++ b/action-test/diff/sample.rs
+          @@ -1,2 +1,2 @@
+          -// A parameter in a comment.
+          +// A paramter in a comment.
+           // An enviroment in a comment.
+          PATCH
+
+      - name: A clean tree passes
+        uses: ./
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/clean
+          isolated: true
+
+      - name: A path beginning with dashes is not parsed as an option
+        uses: ./
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: --spellotron-option.rs
+          isolated: true
+
+      - name: An invalid release version is refused before download
+        id: invalid-version
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ../../latest
+          files: action-test/clean
+          isolated: true
+
+      - name: The invalid version failed
+        if: steps.invalid-version.outcome != 'failure'
+        shell: bash
+        run: exit 1
+
+      - name: A misspelling fails the step
+        id: dirty
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/dirty
+          isolated: true
+
+      - name: The failure was the one that was wanted
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.dirty.outcome }}
+          FINDINGS: ${{ steps.dirty.outputs.findings }}
+        run: |
+          set -euo pipefail
+          if [[ "$OUTCOME" != "failure" ]]; then
+            echo "the action reported success on two misspellings" >&2
+            exit 1
+          fi
+          if [[ "$FINDINGS" != "2" ]]; then
+            echo "expected two warnings, the action counted '${FINDINGS}'" >&2
+            exit 1
+          fi
+
+      - name: A supplied diff selects only its changed line
+        id: diff
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/diff
+          in_diff: action-test/change.patch
+          isolated: true
+
+      - name: The diff selected exactly one finding
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.diff.outcome }}
+          FINDINGS: ${{ steps.diff.outputs.findings }}
+        run: |
+          set -euo pipefail
+          if [[ "$OUTCOME" != "failure" || "$FINDINGS" != "1" ]]; then
+            echo "the diff-selected action outcome was '$OUTCOME' with '$FINDINGS' findings" >&2
+            exit 1
+          fi
+
+      - name: A SARIF log is written when one is asked for
+        id: sarif
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/dirty
+          isolated: true
+          annotate: false
+          sarif: action-test/spellotron.sarif
+
+      - name: The SARIF log says what it should
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Parsing it is the point: a log that upload-sarif rejects is worse than no log at all,
+          # because the job that produced it went green.
+          jq -e '
+            .version == "2.1.0"
+            and (.runs[0].results | length) == 2
+            and .runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri
+                == "action-test/dirty/sample.rs"
+          ' action-test/spellotron.sarif > /dev/null
+
+      - name: Writing changes corrects the file
+        uses: ./
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/dirty
+          isolated: true
+          write_changes: true
+
+      - name: The corrections landed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat action-test/dirty/sample.rs
+          if grep -qE 'paramter|enviroment' action-test/dirty/sample.rs; then
+            echo "the file still holds the misspellings the fix was supposed to correct" >&2
+            exit 1
+          fi

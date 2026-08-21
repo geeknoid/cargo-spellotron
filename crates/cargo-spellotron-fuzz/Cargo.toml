@@ -1,0 +1,26 @@
+[package]
+name = "cargo-spellotron-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+bolero.workspace = true
+camino.workspace = true
+cargo-spellotron-engine.workspace = true
+cargo-spellotron-extract.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "extract"
+harness = false
+
+[[test]]
+name = "tokenize"
+harness = false
+
+[lints]
+workspace = true
